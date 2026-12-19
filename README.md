@@ -89,7 +89,7 @@ adb forward tcp:6655 tcp:6655
 **Demo 1: the generic script works on L1 only**
 
 ```bash
-frida -U -f com.ikpehlivan.layerlab.l1 -l frida/01_generic_universal.js
+frida -H 127.0.0.1:6655 -f com.ikpehlivan.layerlab.l1 -l frida/01_generic_universal.js
 ```
 
 **Demo 2: the chained bypass**
@@ -150,7 +150,8 @@ Known leftover: Frida prints `TypeError: cannot read property 'address' of undef
 | App closes at launch | Frida port or thread tripwire | custom port, spawn mode |
 | UI opens, DECOY flag | verdict patched, probes not | zero the probes |
 | Hook not found | R8 renamed the method | `resolve.py` with the matching `mapping.txt` |
-| Dies after about 1.5 s on L3 | watchdog saw maps or threads | syscall filter, check syscall numbers for the CPU architecture |
+| L3 closes at once | native probe mask is not 0 (for example `0x20`, qemu prop, read with `__system_property_get`) | syscall filter plus a `__system_property_get` filter; log `Native.probe` to see the mask |
+| L3 dies after a moment | the watchdog rescans maps and thread names every 1.5 s (not measured on a device) | syscall filter, check syscall numbers for the CPU architecture |
 | Nothing in Burp | hostname override or CA | `layerlab.local` to `127.0.0.1`, CA on the device |
 | Hook installed but never fires | ART compiled code skips the hook | `Java.deoptimizeEverything()` (already in both scripts) |
 | `INSTALL_FAILED_NO_MATCHING_ABIS` | device ABI not in `abiFilters` | check `getprop ro.product.cpu.abi`; x86, x86_64 and arm64-v8a are built |
