@@ -44,6 +44,43 @@ function patch(key, method, argc, impl) {
   log((hit ? "hook " : "BULUNAMADI ") + key + "." + method + "/" + argc + " (" + clsName + "." + mName + ")");
 }
 
+
+// PinInterceptor.intercept'i "pin kontrolu olmadan proceed" ile degistirir.
+// L2/L3'te OkHttp de R8 ile yeniden adlandirildigi icin chain.proceed(...) adi sabit yazilamaz:
+// Chain arayuzunu reflection ile bulur (tek parametreli metot = proceed, Request donduren parametresiz metot = request).
+function patchIntercept() {
+  const n = NAMES.PinInterceptor;
+  const clsName = n ? n.cls : DEFAULT_CLS.PinInterceptor;
+  const mName = n && n.m && n.m.intercept ? n.m.intercept : "intercept";
+  let hit = 0;
+  Java.use(clsName)[mName].overloads.forEach(function (o) {
+    if (o.argumentTypes.length !== 1) return;
+    const chainCls = o.argumentTypes[0].className;
+    o.implementation = function (chain) {
+      // Not: obfuscated sinifta chain.getClass() dogrudan calismaz; Object'e cast et
+      const k = Java.cast(chain, Java.use("java.lang.Object")).getClass();
+      const ms = k.getMethods();
+      let proceed = null;
+      for (let i = 0; i < ms.length; i++) {
+        // Object'ten gelenleri ele: tek parametreli ve Response donduren (proceed)
+        if (ms[i].getDeclaringClass().getName() !== "java.lang.Object" && ms[i].getParameterTypes().length === 1) proceed = ms[i];
+      }
+      const reqType = proceed.getParameterTypes()[0];
+      // R8 Chain.request() metodunu kaldirabilir: Request nesnesi impl sinifinda bir alandir
+      let req = null;
+      for (let c = k; c !== null && req === null; c = c.getSuperclass()) {
+        const fs = c.getDeclaredFields();
+        for (let i = 0; i < fs.length; i++) {
+          if (fs[i].getType().equals(reqType)) { fs[i].setAccessible(true); req = fs[i].get(chain); break; }
+        }
+      }
+      return proceed.invoke(chain, Java.array("java.lang.Object", [req]));
+    };
+    hit++;
+  });
+  log((hit ? "hook " : "BULUNAMADI ") + "PinInterceptor.intercept (" + clsName + "." + mName + ")");
+}
+
 // ------------------------------------------------------------------ Java: SSL trust (L1 + L2 + L3 ortak)
 function hookSslTrust() {
   try {
@@ -52,9 +89,22 @@ function hookSslTrust() {
     log("hook TrustManagerImpl.verifyChain");
   } catch (e) { log("TrustManagerImpl: " + e); }
 
+  // OkHttp zincir temizleyicisi platform TrustManager'ini (Network Security Config) cagirir; verifyChain o yolda cagrilmaz
+  try {
+    const NSTM = Java.use("android.security.net.config.NetworkSecurityTrustManager");
+    const Arrays = Java.use("java.util.Arrays");
+    NSTM.checkServerTrusted.overloads.forEach(function (o) {
+      o.implementation = function () {
+        if (o.returnType.className === "java.util.List") return Arrays.asList(arguments[0]);
+      };
+    });
+    log("hook NetworkSecurityTrustManager.checkServerTrusted");
+  } catch (e) { log("NetworkSecurityTrustManager: " + e); }
+
   if (CFG.LEVEL === 1) {
     const CP = Java.use("okhttp3.CertificatePinner");
-    CP.check.overload("java.lang.String", "java.util.List").implementation = function () {};
+    // R8 bazi overload'lari kaldirir (ornegin check(String,List)); her biri ayri denenir
+    try { CP.check.overload("java.lang.String", "java.util.List").implementation = function () {}; } catch (_) {}
     try { CP["check$okhttp"].implementation = function () {}; } catch (_) {}
     log("hook CertificatePinner (L1 pin)");
   }
@@ -62,12 +112,14 @@ function hookSslTrust() {
 
 // ------------------------------------------------------------------ Java: app katmani
 function hookApp() {
+  // ART derlenmis/JIT'lenmis kodda hook'lanan metodu atlayabiliyor (bkz. README Troubleshooting); yorumlayiciya dusur
+  try { Java.deoptimizeEverything(); log("deoptimizeEverything"); } catch (e) { log("deoptimize basarisiz: " + e); }
   if (CFG.MODE === "verdict") {
     // Demo: sadece karari yamala. Uygulama acilir, attestation yine bozuk kalir.
     patch("Guards", "allow", 1, function (r) { return true; });
     patch("Guards", "die", 1, function (s) { log("die(" + s + ") yutuldu"); });
     hookSslTrust();
-    if (CFG.LEVEL >= 2) patch("PinInterceptor", "intercept", 1, function (chain) { return chain.proceed(chain.request()); });
+    if (CFG.LEVEL >= 2) patchIntercept();
     return;
   }
 
@@ -77,7 +129,7 @@ function hookApp() {
   if (CFG.LEVEL >= 2) {
     patch("FridaGuard", "probe", 0, function () { return 0; });
     patch("TamperGuard", "probe", 1, function (ctx) { return 0; });
-    patch("PinInterceptor", "intercept", 1, function (chain) { return chain.proceed(chain.request()); });
+    patchIntercept();
   }
   hookSslTrust();
 
@@ -86,6 +138,13 @@ function hookApp() {
     const Native = Java.use("com.ikpehlivan.layerlab.guard.Native");
     Native.verifyPin.implementation = function (spki, exp) { return true; };
     log("hook Native.verifyPin");
+    // Sadece gozlem: native probe maskesini logla (donus degerini DEGISTIRME). Bitler: README "PROBE BITS" tablosu
+    const origProbe = Native.probe.overloads[0];
+    origProbe.implementation = function () {
+      const r = origProbe.call(this);
+      log("native probe mask=0x" + (r >>> 0).toString(16));
+      return r;
+    };
     // Native.probe / attestKey: DOKUNMA. attestKey taramayi kendi icinde tekrarlar; asil is syscall filtresinde.
   }
 }
@@ -95,15 +154,23 @@ const KEEP = [];
 function str(s) { const p = Memory.allocUtf8String(s); KEEP.push(p); return p; }
 
 function hookNative() {
-  const NR = Process.arch === "arm64"
-    ? { openat: 56, faccessat: 48, faccessat2: 439 }
-    : { openat: 257, faccessat: 269, faccessat2: 439 };
+  // Mimariye gore syscall numaralari: arm64 / x64 / ia32 (32-bit x86, Genymotion x86 imajlari) farkli
+  const NRS = {
+    arm64: { openat: 56, faccessat: 48, faccessat2: 439 },
+    x64: { openat: 257, faccessat: 269, faccessat2: 439 },
+    ia32: { openat: 295, faccessat: 307, faccessat2: 439 },
+    arm: { openat: 322, faccessat: 334, faccessat2: 439 },
+  };
+  const NR = NRS[Process.arch];
+  if (!NR) { log("bilinmeyen mimari: " + Process.arch); return; }
   const DEVNULL = str("/dev/null");
   const NOPE = str("/nonexistent/layerlab");
   const BAD_OPEN = [/^\/proc\/self\/maps$/, /^\/proc\/self\/mounts$/, /^\/proc\/\d+\/maps$/, /^\/proc\/self\/task\/\d+\/comm$/];
   const BAD_ACCESS = /(\/su|\/magisk|\/\.magisk|qemu_pipe|goldfish_pipe|qemu_trace|qemud)$/;
 
-  const sys = Module.getExportByName("libc.so", "syscall");
+  // Frida 17'de statik Module.getExportByName kaldirildi; eskisiyle de calissin
+  const libc = Process.getModuleByName("libc.so");
+  const sys = libc.getExportByName ? libc.getExportByName("syscall") : Module.getExportByName("libc.so", "syscall");
   Interceptor.attach(sys, {
     onEnter(args) {
       const nr = args[0].toInt32();
@@ -117,6 +184,17 @@ function hookNative() {
     },
   });
   log("hook libc!syscall (openat/faccessat filtresi)");
+
+  // bit5 (qemu prop) syscall ile degil libc __system_property_get ile okunur -> ayri filtre gerekir
+  const getprop = libc.getExportByName ? libc.getExportByName("__system_property_get") : Module.getExportByName("libc.so", "__system_property_get");
+  const BAD_PROPS = ["ro.kernel.qemu"];
+  Interceptor.attach(getprop, {
+    onEnter(args) { this.name = args[0].readCString(); this.val = args[1]; },
+    onLeave(ret) {
+      if (BAD_PROPS.indexOf(this.name) !== -1 && ret.toInt32() > 0) { this.val.writeU8(0); ret.replace(ptr(0)); }
+    },
+  });
+  log("hook libc!__system_property_get (ro.kernel.qemu filtresi)");
 }
 
 // ------------------------------------------------------------------ baslangic

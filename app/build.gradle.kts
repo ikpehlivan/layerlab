@@ -22,7 +22,7 @@ android {
         externalNativeBuild {
             cmake { cppFlags += "-std=c++17" }
         }
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64", "x86") }
     }
 
     flavorDimensions += "level"

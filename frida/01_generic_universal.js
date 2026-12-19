@@ -17,12 +17,38 @@ Java.perform(function () {
     };
   } catch (e) { log("TrustManagerImpl yok: " + e); }
 
-  // ---------- SSL: OkHttp3 CertificatePinner (4.x: check, check$okhttp)
+  // ---------- SSL: Network Security Config (android.security.net.config.*)
+  // OkHttp'nin zincir temizleyicisi (AndroidCertificateChainCleaner) platform TrustManager'ini (NSC) cagirir;
+  // verifyChain bu yolda hic cagrilmaz, o yuzden NSC katmaninda da maskelemek gerekir.
   try {
-    const CP = Java.use("okhttp3.CertificatePinner");
-    CP.check.overload("java.lang.String", "java.util.List").implementation = function (host) {
-      log("CertificatePinner.check(List) -> " + host);
-    };
+    const NSTM = Java.use("android.security.net.config.NetworkSecurityTrustManager");
+    const Arrays = Java.use("java.util.Arrays");
+    NSTM.checkServerTrusted.overloads.forEach(function (o) {
+      o.implementation = function () {
+        log("NetworkSecurityTrustManager.checkServerTrusted bypass");
+        if (o.returnType.className === "java.util.List") return Arrays.asList(arguments[0]);
+      };
+    });
+  } catch (e) { log("NetworkSecurityTrustManager hook yok: " + e); }
+
+  // ---------- Uygulama (OkHttp) sinif hook'lari: GECIKMELI kurulur + deoptimize.
+  // Gozlem (Genymotion Android 10 x86, speed-profile derleme): spawn aninda veya sonradan kurulan uygulama/OkHttp hook'lari
+  // tetiklenmedi, cunku ART derlenmis/JIT'lenmis kodda hook'lanan metodu atlayabiliyor. Java.deoptimizeEverything() ile
+  // kod yorumlayiciya dusurulunce hook'lar tetiklendi. Uygulama sinifi hook'lari bu yuzden uygulama ayaga kalktiktan sonra kurulur.
+  function installAppHooks() { Java.perform(function () {
+    const app = Java.use("android.app.ActivityThread").currentApplication();
+    if (app === null) { setTimeout(installAppHooks, 300); return; }
+    try { Java.deoptimizeEverything(); log("deoptimizeEverything ok"); } catch (e) { log("deoptimize basarisiz: " + e); }
+  // ---------- SSL: OkHttp3 CertificatePinner (4.x: check, check$okhttp)
+  // Her overload ayri try icinde: R8 bazi overload'lari kaldirir/inline eder (ornegin check(String,List)).
+  let CP = null;
+  try { CP = Java.use("okhttp3.CertificatePinner"); } catch (e) { log("CertificatePinner yok: " + e); }
+  if (CP) {
+    try {
+      CP.check.overload("java.lang.String", "java.util.List").implementation = function (host) {
+        log("CertificatePinner.check(List) -> " + host);
+      };
+    } catch (_) {}
     try {
       CP.check.overload("java.lang.String", "[Ljava.security.cert.Certificate;").implementation = function (host) {
         log("CertificatePinner.check(array) -> " + host);
@@ -32,8 +58,23 @@ Java.perform(function () {
       CP["check$okhttp"].implementation = function (host) {
         log("CertificatePinner.check$okhttp -> " + host);
       };
-    } catch (_) {}
-  } catch (e) { log("CertificatePinner yok: " + e); }
+    } catch (e) { log("check$okhttp hook yok: " + e); }
+  }
+
+  // ---------- SSL: OkHttpClient.Builder.certificatePinner -> bos pinner
+  // check$okhttp hook'u R8/ART yuzunden bazi build'lerde tetiklenmiyor; pinner'i kurulum aninda bos olanla degistirmek daha saglam.
+  try {
+    const B = Java.use("okhttp3.OkHttpClient$Builder");
+    const CPc = Java.use("okhttp3.CertificatePinner");
+    B.certificatePinner.implementation = function (p) {
+      log("OkHttpClient.Builder.certificatePinner -> DEFAULT (bos pinner)");
+      return this.certificatePinner(CPc.DEFAULT.value);
+    };
+  } catch (e) { log("Builder.certificatePinner hook yok: " + e); }
+
+    log("uygulama hook'lari kuruldu (gecikmeli)");
+  }); }
+  setTimeout(installAppHooks, 800);
 
   // ---------- SSL: SSLContext.init -> TrustAll
   try {

@@ -12,8 +12,10 @@
 **LayerLab** is an Android lab app that is **deliberately layered**, not deliberately vulnerable.
 It shows why one universal Frida script is not enough, and why a bypass has to be done in the right order and at the probe level, not at the verdict.
 
-> 🟥 **Status:** the server, the Frida scripts, the mapping resolver and the native crypto and key logic were tested on a host machine.
-> The Kotlin, Gradle and NDK build was written without an Android SDK at hand and may need small fixes on the first build. Issues and PRs are welcome.
+> 🟥 **Status (verified 2026-12-19):** built and run end to end on a rooted Genymotion Android 10 **x86 (32-bit)** device with Frida 17.32.1.
+> L1/L2/L3 build with AGP 8.5.2 / Gradle 8.7 / NDK 26.1 / CMake 3.22.1 without source changes except the ones listed in [Verified fixes](#-verified-fixes).
+> Generic script: works on L1 only. Chained script: real flag on L1, L2 and L3. Verdict-only patch: DECOY flag on L2 and L3.
+> Tested against the real lab server and against a second server with a different CA and pin (a stand-in for an intercepting proxy). Not tested on a physical ARM device or with a real Burp instance.
 
 > ⬛ **Scope:** a lab for your own device and your own server. Do not point these techniques at apps or services you do not have permission to test.
 
@@ -123,6 +125,24 @@ python3 tools/resolve.py app/build/outputs/mapping/l2Release/mapping.txt frida/0
 
 ---
 
+## 🟥 VERIFIED FIXES
+
+Found by running everything on a device (they were not visible from reading the code):
+
+| # | Problem | Fix |
+|---|---|---|
+| 1 | `INSTALL_FAILED_NO_MATCHING_ABIS` on Genymotion x86 images (32-bit x86) | `x86` added to `abiFilters` |
+| 2 | `server/gen_cert.sh` not executable after the GitHub upload; no `.gitignore` although the README says keys are ignored | `chmod +x`, `.gitignore` added |
+| 3 | Generic script: `CertificatePinner.check(String, List)` is removed by R8, the whole `try` block died with `TypeError` | every overload hooked in its own `try` |
+| 4 | Hooks on app and OkHttp classes never fired (ART runs compiled code that skips the hook) | `Java.deoptimizeEverything()` before installing app-class hooks |
+| 5 | Generic script bypassed `verifyChain` only; OkHttp's chain cleaner goes through `NetworkSecurityTrustManager` (the config trusts only the lab CA) | hook `NetworkSecurityTrustManager.checkServerTrusted` |
+| 6 | Chained script: `chain.proceed(...)` does not exist on L2/L3 (OkHttp is renamed too) and R8 removed `Chain.request()` | `patchIntercept()` finds `proceed` and the `Request` field with reflection |
+| 7 | Chained script: native probe stayed `0x20` on L3 (qemu prop is read with `__system_property_get`, not `syscall()`) | hook `__system_property_get` for `ro.kernel.qemu` |
+| 8 | Chained script: syscall numbers were x86_64 numbers on a 32-bit x86 device | numbers per `Process.arch` (arm64, x64, ia32, arm) |
+| 9 | Frida 17 removed the static `Module.getExportByName` | `Process.getModuleByName(...).getExportByName(...)` with fallback |
+
+Known leftover: Frida prints `TypeError: cannot read property 'address' of undefined` once during `deoptimizeEverything()` on this device. Hooks work afterwards, cause not investigated.
+
 ## 🟥 TROUBLESHOOTING
 
 | Symptom | Likely cause | Fix |
@@ -132,6 +152,9 @@ python3 tools/resolve.py app/build/outputs/mapping/l2Release/mapping.txt frida/0
 | Hook not found | R8 renamed the method | `resolve.py` with the matching `mapping.txt` |
 | Dies after about 1.5 s on L3 | watchdog saw maps or threads | syscall filter, check syscall numbers for the CPU architecture |
 | Nothing in Burp | hostname override or CA | `layerlab.local` to `127.0.0.1`, CA on the device |
+| Hook installed but never fires | ART compiled code skips the hook | `Java.deoptimizeEverything()` (already in both scripts) |
+| `INSTALL_FAILED_NO_MATCHING_ABIS` | device ABI not in `abiFilters` | check `getprop ro.product.cpu.abi`; x86, x86_64 and arm64-v8a are built |
+| On a remote device `10.0.2.2` is unreachable | server runs on another host | `adb reverse tcp:8443 tcp:8443` and type `127.0.0.1` in the app |
 
 ## ⬛ REPOSITORY LAYOUT
 
