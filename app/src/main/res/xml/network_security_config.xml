@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sadece lab CA'ya guven: sistem CA'lari ve kullanici CA'lari (Burp) kabul edilmez -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="@raw/lab_ca" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
